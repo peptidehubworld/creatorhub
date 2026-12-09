@@ -197,7 +197,7 @@ def _extract_browser_log_tail(raw: str) -> str:
     return merged[:180] + ("…" if len(merged) > 180 else "")
 
 
-def format_browser_launch_error(exc: Exception) -> str:
+def format_browser_launch_error(exc: Exception, runtime_version: str = "") -> str:
     """Translate raw Patchright/Chromium launch exceptions into concise, actionable Chinese hints.
 
     Returns an empty string when *exc* is not a recognized browser launch/profile error so callers
@@ -228,6 +228,22 @@ def format_browser_launch_error(exc: Exception) -> str:
             "aw, snap",
         )
     ):
+        version = str(runtime_version or "").strip()
+        if not version:
+            match = re.search(
+                r"(?:chromium|chrome)[-_/ ]?(\d{2,3})\.\d+", raw, re.I)
+            if match:
+                version = match.group(1)
+        if version and not version.startswith("150"):
+            detail = ""
+            match = re.search(r"process did exit:\s*([^\n]+)", raw, re.I)
+            if match:
+                detail = f"（底层：{match.group(1).strip()}）"
+            return (
+                "浏览器内核启动时发生崩溃（SIGSEGV/渲染进程退出）。"
+                "已自动尝试重新启动一次；若仍失败，请关闭该账号窗口后重试，"
+                f"或切换至其他内核/系统 Chrome。{detail}"
+            )
         return (
             "浏览器标签页渲染进程意外崩溃（常见于 Fingerprint Chromium 150.0.7871.186 开启 Canvas 噪点伪装后的像素读回缺陷）："
             "请确认已在「浏览器内核」刷新内核版本以启用自动防崩保护，或在账号「设备指纹配置 → 高级设置」中将 Canvas 设为关闭，"
@@ -524,6 +540,9 @@ class BrowserManager:
         self._profile_dir_by_key: Dict[Any, str] = {}
         self._proxy_relays: Dict[Any, HttpProxyAuthRelay | Socks5AuthRelay] = {}
         self._profile_process_locks: Dict[Any, _ProfileProcessLock] = {}
+        # 授权受限的指纹内核（如 CloakBrowser 免费 key）同时只允许 1 个会话
+        self._license_session_lock = asyncio.Lock()
+        self._license_session_owner: int | None = None
         self._cdp_backend = None
         self._bitbrowser_backend: BitBrowserCdpBackend | None = None
         self.xhs_interaction = XhsInteractionPolicy()
@@ -1060,6 +1079,40 @@ class BrowserManager:
                 return FINGERPRINT_CHROMIUM_BACKEND
             return LOCAL_BACKEND
         return requested
+
+    def _is_license_limited_target(self, target) -> bool:
+        """当前目标是否使用受授权并发限制的指纹内核（CloakBrowser 免费 key）。"""
+        if target is None:
+            return False
+        try:
+            identity = target if isinstance(target, Identity) else self.identity_for(target)
+        except Exception:
+            return False
+        if self.effective_browser_backend(identity) != FINGERPRINT_CHROMIUM_BACKEND:
+            return False
+        runtime_id = str(getattr(identity, "browser_runtime_id", "") or "").strip()
+        backend = self._fingerprint_backends.get(runtime_id)
+        if backend is None:
+            backend = self._default_fingerprint_backend()
+        path = str(backend.executable_path or "").lower()
+        return "cloakbrowser" in path
+
+    @asynccontextmanager
+    async def license_session_guard(self, target):
+        """把使用同一受限授权内核的账号操作串行化，避免并发抢会话名额。"""
+        if not self._is_license_limited_target(target):
+            yield
+            return
+        owner = id(asyncio.current_task())
+        if self._license_session_owner == owner:
+            yield
+            return
+        async with self._license_session_lock:
+            self._license_session_owner = owner
+            try:
+                yield
+            finally:
+                self._license_session_owner = None
 
     def backend_status(
             self, requested: str = DEFAULT_BACKEND,
@@ -1659,6 +1712,28 @@ class BrowserManager:
                                 "系统 Chrome 启动异常，已自动回退到内置 Chromium 内核"
                             )
 
+                # 3) 指纹内核偶发 SIGSEGV：等崩溃进程完全退出后重试一次
+                if (
+                    ctx is None
+                    and fingerprint_plan is not None
+                    and is_browser_launch_closed_error(launch_exc or exc)
+                    and "session limit" not in str(launch_exc or exc).lower()
+                ):
+                    _log.warning(
+                        "指纹内核启动崩溃，等待后重试一次: %s",
+                        format_browser_launch_error(
+                            launch_exc or exc,
+                            getattr(fingerprint_plan, "version", ""),
+                        ) or str(launch_exc or exc)[:220],
+                    )
+                    with suppress(Exception):
+                        await self._wait_for_profile_unlock(pdir)
+                    await asyncio.sleep(0.6)
+                    try:
+                        ctx = await self._pw.chromium.launch_persistent_context(**kwargs)
+                    except Exception as retry_exc:
+                        launch_exc = retry_exc
+
             if ctx is None:
                 if relay is not None:
                     with suppress(Exception):
@@ -1809,8 +1884,25 @@ class BrowserManager:
                 return False
         return True
 
+    async def _graceful_fingerprint_close(self, ctx: BrowserContext) -> None:
+        """让指纹内核通过 CDP 自行关闭，避免授权版内核的会话名额残留。"""
+        try:
+            pages = list(getattr(ctx, "pages", ()) or ())
+            page = pages[0] if pages else None
+            if page is None or getattr(page, "is_closed", lambda: False)():
+                return
+            session = await ctx.new_cdp_session(page)
+            try:
+                await session.send("Browser.close")
+            finally:
+                with suppress(Exception):
+                    await session.detach()
+        except Exception:
+            return
+
     async def _close_key_unlocked(self, key: Any) -> None:
         ctx = self._contexts.pop(key, None)
+        backend = self._backend_by_key.get(key)
         self._startup_pages.pop(key, None)
         session = self._cdp_sessions.pop(key, None)
         bitbrowser_session = self._bitbrowser_sessions.pop(key, None)
@@ -1846,6 +1938,8 @@ class BrowserManager:
                     await self._cdp_backend.close(session)
                 return
             if ctx is not None:
+                if backend == FINGERPRINT_CHROMIUM_BACKEND:
+                    await self._graceful_fingerprint_close(ctx)
                 with suppress(Exception):
                     await ctx.close()
         finally:
@@ -2299,6 +2393,7 @@ class BrowserManager:
             }
         finally:
             if context is not None:
+                await self._graceful_fingerprint_close(context)
                 with suppress(Exception):
                     await context.close()
             self._release_profile_lock(identity.key)
@@ -3098,6 +3193,8 @@ class BrowserManager:
             yield ctx
         finally:
             if ctx is not None:
+                if fresh_identity.browser_backend == FINGERPRINT_CHROMIUM_BACKEND:
+                    await self._graceful_fingerprint_close(ctx)
                 with suppress(Exception):
                     await ctx.close()
             self._release_profile_lock(fresh_identity.key)

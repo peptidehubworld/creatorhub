@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import shutil
@@ -38,6 +39,11 @@ from ..probe import (
 from ..schema import RemixScene, RemixSpec, WatermarkMaskSpec
 from ..subtitle import TimedSubtitleInput, build_subtitle_cue_items, generate_ass_subtitles
 from .base import CompileContext, CompileResult, RemixCanceledError, RemixCompileError, TargetCompiler
+
+_log = logging.getLogger("remix")
+
+# 本机 FFmpeg 是否支持 -filter_complex_script；不支持时回退到 -filter_complex 内联图
+_FFMPEG_CAPS: dict[str, bool | None] = {"filter_complex_script": None}
 
 
 @dataclass
@@ -164,6 +170,7 @@ def _extract_ffmpeg_error_summary(stderr_txt: str, *, max_len: int = 280) -> str
         return "未知 FFmpeg 渲染错误"
     priority_keys = (
         "no such filter",
+        "unrecognized option",
         "option not found",
         "error initializing",
         "could not",
@@ -1818,10 +1825,16 @@ class FFmpegVideoCompiler(TargetCompiler):
             fg_lines.append(f"[{cur_a}]{','.join(audio_tail_ops)}[afinal]")
 
             master_fg_file = work_dir / "master_graph.txt"
-            master_fg_file.write_text(";\n".join(fg_lines), encoding="utf-8")
+            graph_text = ";\n".join(fg_lines)
+            master_fg_file.write_text(graph_text, encoding="utf-8")
 
             enc_args = build_video_encoder_args(chosen_enc, mode=enc_mode)
             label = f"正在合成成片（{chosen_enc}）" if not is_preview else "正在生成 5 秒样片"
+            filter_args = (
+                ["-filter_complex", graph_text]
+                if _FFMPEG_CAPS["filter_complex_script"] is False
+                else ["-filter_complex_script", "master_graph.txt"]
+            )
             cmd = [
                 exe,
                 "-nostdin",
@@ -1831,8 +1844,7 @@ class FFmpegVideoCompiler(TargetCompiler):
                 "-protocol_whitelist",
                 "file,pipe",
                 *inputs,
-                "-filter_complex_script",
-                "master_graph.txt",
+                *filter_args,
                 "-map",
                 "[vfinal]",
                 "-map",
@@ -1850,7 +1862,7 @@ class FFmpegVideoCompiler(TargetCompiler):
                 "-y",
                 str(out_mp4),
             ]
-            return _run_subprocess_checked(
+            rc, err_txt = _run_subprocess_checked(
                 ctx,
                 cmd,
                 cwd=work_dir,
@@ -1859,6 +1871,36 @@ class FFmpegVideoCompiler(TargetCompiler):
                 progress_range=(55.0, 94.0),
                 progress_label=label,
             )
+            err_low = (err_txt or "").lower()
+            if (
+                rc != 0
+                and _FFMPEG_CAPS["filter_complex_script"] is not False
+                and "filter_complex_script" in err_low
+                and ("unrecognized option" in err_low or "option not found" in err_low)
+            ):
+                _FFMPEG_CAPS["filter_complex_script"] = False
+                _log.warning(
+                    "本机 FFmpeg 不支持 -filter_complex_script，自动回退到 -filter_complex 内联图")
+                idx = cmd.index("-filter_complex_script")
+                cmd = cmd[:idx] + ["-filter_complex", graph_text] + cmd[idx + 2:]
+                rc, err_txt = _run_subprocess_checked(
+                    ctx,
+                    cmd,
+                    cwd=work_dir,
+                    timeout=timeout_sec,
+                    progress_duration=total_duration,
+                    progress_range=(55.0, 94.0),
+                    progress_label=label,
+                )
+            if rc == 0:
+                if "-filter_complex_script" in cmd:
+                    _FFMPEG_CAPS["filter_complex_script"] = True
+            else:
+                _log.warning(
+                    "FFmpeg 成片合成失败 rc=%s cmd=%s stderr=%s graph=%s",
+                    rc, " ".join(cmd), (err_txt or "")[:2000], graph_text[:4000],
+                )
+            return rc, err_txt
 
         use_pillow_sub = bool(has_ass and (not ffmpeg_supports_filter("ass", exe)))
         rc, err_txt = _try_encode(encoder, use_pillow_sub=use_pillow_sub)

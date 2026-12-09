@@ -51,6 +51,10 @@ docs/
 # 品牌图标设计稿(暂不随仓库提交)
 assets/brand/
 
+# 本地自用启动脚本与配置（含密钥/本机代理）
+start-local.sh
+*.local.env
+
 # 本地忽略的临时目录
 _ref/
 

@@ -338,14 +338,17 @@ class MonitorEngine(
         lock = self.browser.lock_for(key)
         if skip_busy and lock.locked():
             raise _AccountCheckBusy()
-        async with self._active_sem:
-            async with self.risk.network_guard(account):
-                if skip_busy and lock.locked():
-                    raise _AccountCheckBusy()
-                async with lock:
-                    if account_id and self._load_account(account_id) is None:
-                        raise AccountUnavailableError("绑定账号已删除，操作已停止")
-                    yield account
+        # 授权受限的指纹内核（CloakBrowser 免费 key）只允许 1 个会话，
+        # 在全局并发/账号锁之外再加一层串行，避免多个任务同时抢名额。
+        async with self.browser.license_session_guard(operation_target or account):
+            async with self._active_sem:
+                async with self.risk.network_guard(account):
+                    if skip_busy and lock.locked():
+                        raise _AccountCheckBusy()
+                    async with lock:
+                        if account_id and self._load_account(account_id) is None:
+                            raise AccountUnavailableError("绑定账号已删除，操作已停止")
+                        yield account
 
     def _fail_missing_account_task(self, model, task_id: int) -> dict:
         with get_session() as session:

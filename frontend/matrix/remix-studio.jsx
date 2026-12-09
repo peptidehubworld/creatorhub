@@ -858,7 +858,14 @@ export function VideoRemixStudio({ ctx }) {
         if (runAsLocal && !localFast && !aiReady) {
           matrixToast(`未配置大模型，已自动使用「本地智能快剪」生成 ${scCount} 段高光分镜！`, "ok", 4500);
         } else if (usedFallback) {
-          matrixToast(`上游模型响应超时，已自动无缝降级为本地高可用快剪（共 ${scCount} 段）！`, "info", 5000);
+          const fallbackReason = String(res.usage?.reason || "").trim();
+          matrixToast(
+            fallbackReason
+              ? `上游模型未完成编排，已自动降级为本地高可用快剪（共 ${scCount} 段）：${fallbackReason}`
+              : `上游模型调用失败，已自动无缝降级为本地高可用快剪（共 ${scCount} 段）！`,
+            "info",
+            7000,
+          );
         } else if (runAsLocal) {
           matrixToast(`极速智剪完成（共 ${scCount} 段镜头：已前置高光钩子并注入双机位切镜）！`, "ok", 4000);
         } else {
