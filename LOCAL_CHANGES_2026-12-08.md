@@ -52,7 +52,7 @@
 ## 六、一键启动
 
 ```bash
-cd /Users/excel/Documents/work/creatorhub/creatorhub && ./start-local.sh
+cd /Users/excel/Documents/work/creatorhub-origin && ./start-local.sh
 ```
 
 启动后访问：<http://127.0.0.1:8000>
