@@ -146,6 +146,29 @@ def is_browser_launch_closed_error(exc: Exception) -> bool:
     )
 
 
+# CloakBrowser Pro 的 license 拒绝退出码，见 cloakbrowser/license.py。
+_CLOAKBROWSER_LICENSE_EXIT_CODES = {
+    76: "CloakBrowser 授权会话名额已满：请先关闭其他已打开的浏览器窗口；"
+        "免费/试用套餐的名额在会话结束约 4 分钟后自动释放，稍后重试即可。",
+    77: "CloakBrowser 授权 key 无效或已过期：请检查 ~/.cloakbrowser/license.key "
+        "或 CLOAKBROWSER_LICENSE_KEY。",
+    78: "无法验证 CloakBrowser 授权：授权服务器不可达或代理未生效，请检查网络/代理后重试。",
+    79: "CloakBrowser 本地授权配置异常：请检查 ~/.cloakbrowser 目录是否可写。",
+}
+
+
+def cloakbrowser_license_hint(exc: Exception) -> str:
+    """把 CloakBrowser 的 license 退出码（76-79）翻译成准确提示，否则返回空串。"""
+    match = re.search(r"process did exit:\s*exitCode=(\d+)", str(exc or ""), re.I)
+    if match is None:
+        return ""
+    try:
+        code = int(match.group(1))
+    except ValueError:
+        return ""
+    return _CLOAKBROWSER_LICENSE_EXIT_CODES.get(code, "")
+
+
 def _extract_browser_log_tail(raw: str) -> str:
     """Strip verbose <launching> CLI flags and keep only the concise stderr/exit tail."""
     text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -210,6 +233,9 @@ def format_browser_launch_error(exc: Exception, runtime_version: str = "") -> st
         )
     raw = str(exc or "").strip()
     lower = raw.lower()
+    license_hint = cloakbrowser_license_hint(exc)
+    if license_hint:
+        return license_hint
     if "chrome profile is already in use" in lower or "profile 已被其他进程占用" in raw:
         return (
             "账号浏览器目录正被占用，请先关闭该账号已打开的浏览器窗口"
@@ -1717,6 +1743,7 @@ class BrowserManager:
                     ctx is None
                     and fingerprint_plan is not None
                     and is_browser_launch_closed_error(launch_exc or exc)
+                    and not cloakbrowser_license_hint(launch_exc or exc)
                     and "session limit" not in str(launch_exc or exc).lower()
                 ):
                     _log.warning(
