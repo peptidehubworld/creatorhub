@@ -33,6 +33,7 @@ from app.engine.comment_watches import CommentWatchMixin
 from app.engine.comment_watches_ext import CommentWatchPlatformsMixin
 from app.engine.danmaku_watches import DanmakuWatchMixin
 from app.engine.download_jobs import MediaDownloadMixin
+from app.engine.growth_watches import GrowthWatchMixin
 from app.engine.health_probes import HealthProbeMixin
 from app.engine.publish_jobs import PublishJobMixin
 from app.engine.target_scans import TargetScanMixin
@@ -47,6 +48,7 @@ class MonitorEngine(
     SocialTargetScanMixin,
     NoteTargetScanMixin,
     DanmakuWatchMixin,
+    GrowthWatchMixin,
     CommentWatchMixin,
     WorkSyncMixin,
     CommentWatchPlatformsMixin,
@@ -114,11 +116,11 @@ class MonitorEngine(
             resolver = getattr(self.browser, "effective_browser_backend", None)
             if callable(resolver):
                 try:
-                    if resolver(identity_or_account) == "bitbrowser":
+                    if resolver(identity_or_account) == "adspower":
                         return True
                 except Exception:
                     pass
-            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "bitbrowser":
+            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "adspower":
                 return True
             if (
                 bool(getattr(self.cfg.engine, "xhs_publish_role_force_browser", True))
@@ -128,7 +130,7 @@ class MonitorEngine(
         return False
 
     def _twitter_effective_read_mode(self, identity_or_account=None) -> str:
-        """解析 X (Twitter) 实际读取模式；发布主号与比特浏览器账号默认走隔离浏览器，避免与裸 HTTP 混跑。"""
+        """解析 X (Twitter) 实际读取模式；发布主号与 AdsPower 账号默认走隔离浏览器，避免与裸 HTTP 混跑。"""
         configured = str(getattr(self.cfg.engine, "twitter_read_mode", "hybrid") or "hybrid").strip().lower()
         if configured not in {"hybrid", "api", "browser"}:
             configured = "hybrid"
@@ -136,11 +138,11 @@ class MonitorEngine(
             resolver = getattr(self.browser, "effective_browser_backend", None)
             if callable(resolver):
                 try:
-                    if resolver(identity_or_account) == "bitbrowser":
+                    if resolver(identity_or_account) == "adspower":
                         return "browser"
                 except Exception:
                     pass
-            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "bitbrowser":
+            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "adspower":
                 return "browser"
             if (
                 bool(getattr(self.cfg.engine, "twitter_publish_role_force_browser", True))
@@ -703,10 +705,12 @@ class MonitorEngine(
                     # 秒级读取不连带加速重试、保活或写操作队列；异常也保留等待。
                     next_maintenance_at = time.monotonic() + 15
                     self._prune_risk_events_if_due(datetime.utcnow())
+                    self._prune_growth_data_if_due(datetime.utcnow())
                     await self._collect_idle_browser_sessions(time.time())
                 await self._scan_once()
                 await self._scan_comment_watches()
                 await self._scan_danmaku_watches()
+                await self._scan_growth_watches()
                 if maintenance_due:
                     await self._retry_failed()
                     await self._process_risk_recovery()

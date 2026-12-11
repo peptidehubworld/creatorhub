@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { Icon, SelectBox } from "../ui/primitives";
+import { selectionMarker } from "../ui/motion";
 import { PLATFORMS, PF_MAP, matrixApi, matrixToast, fmtShortTime } from "./constants";
 import { RemixStage } from "./remix-stage";
 import { RemixStoryboard } from "./remix-storyboard";
@@ -8,6 +9,7 @@ import { RemixCompareModal } from "./remix-compare-modal";
 import { RemixReplicateModal } from "./remix-replicate-modal";
 import { RemixToolkitModal } from "./remix-toolkit-modal";
 import { RemixCanvas } from "./remix-canvas";
+import { RemixAssetVaultModal } from "./remix-asset-vault-modal";
 import {
   RemixQuickSetupModal,
   RemixMediaPickerModal,
@@ -91,6 +93,11 @@ export function VideoRemixStudio({ ctx }) {
   const [aiLiveStatus, setAiLiveStatus] = useState(null); // { kind, pct, label, startedAt }
   const [nowTick, setNowTick] = useState(() => Date.now());
   const aiAbortRef = useRef(null);
+  const levelSegRef = useRef(null);
+  useLayoutEffect(() => {
+    if (!project || !spec) return undefined;
+    return selectionMarker(levelSegRef.current, "button.active");
+  }, [Boolean(project && spec)]);
 
   // Modals & pending render resume
   const [setupOpen, setSetupOpen] = useState(false);
@@ -101,6 +108,7 @@ export function VideoRemixStudio({ ctx }) {
   const [pickerTargetScene, setPickerTargetScene] = useState(""); // "" = 新建工程 | "__all__" = 批量铺入全片 | "sc_xx" = 替换单段
   const [replacingMedia, setReplacingMedia] = useState(false);
   const [brandKitOpen, setBrandKitOpen] = useState(false);
+  const [assetVaultOpen, setAssetVaultOpen] = useState(false);
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
   const [recipeEditTarget, setRecipeEditTarget] = useState(null);
   const [recipeSeedFromSpec, setRecipeSeedFromSpec] = useState(false);
@@ -189,8 +197,16 @@ export function VideoRemixStudio({ ctx }) {
     }
   }, [ctx.globalMode, ctx.platform, loadProjectDetail, loadSettingsAndList]);
 
-  // Initial load & cross-module preset / SSE listeners
+  // Lazy-load initial project data only once the user actually visits remix-studio
+  // (avoids preloading hidden <video> streams on #accounts/#overview and hogging HTTP/1.1 sockets).
+  const initialLoadedRef = useRef(false);
   useEffect(() => {
+    if (initialLoadedRef.current) return undefined;
+    const hasPendingIntent = Boolean(
+      window.__chReplicatePreset || window.__chRemixPreset || window.__chRemixProjectId
+    );
+    if (ctx.tab !== "remix-studio" && !hasPendingIntent) return undefined;
+    initialLoadedRef.current = true;
     let mounted = true;
     (async () => {
       const { projects: initialList } = await loadSettingsAndList();
@@ -214,7 +230,7 @@ export function VideoRemixStudio({ ctx }) {
       }
     })();
     return () => { mounted = false; };
-  }, []);
+  }, [ctx.tab, createFromPresetPayload, loadProjectDetail, loadSettingsAndList]);
 
   useEffect(() => {
     const onPreset = e => {
@@ -1353,7 +1369,7 @@ export function VideoRemixStudio({ ctx }) {
           </div>
 
           {isEditing ? (
-            <div key="editing-tabs" className="rx-level-seg" role="tablist" aria-label="编辑视图切换">
+            <div key="editing-tabs" ref={levelSegRef} className="rx-level-seg" role="tablist" aria-label="编辑视图切换">
               <button
                 type="button"
                 role="tab"
@@ -1388,6 +1404,15 @@ export function VideoRemixStudio({ ctx }) {
             </div>
           ) : (
             <div key="home-actions" className="rx-topbar-right">
+              <button
+                type="button"
+                className="ghost sm rx-compact-btn"
+                onClick={() => setAssetVaultOpen(true)}
+                title="管理跨工程复用的角色定妆图、产品主体图与固定场景资产库"
+              >
+                <Icon name="layers" /><span>资产库</span>
+              </button>
+
               <button
                 type="button"
                 className="ghost sm rx-compact-btn"
@@ -1436,6 +1461,15 @@ export function VideoRemixStudio({ ctx }) {
                 ariaLabel="目标发布平台与安全区"
                 options={PLATFORMS.map(p => ({ value: p.id, label: `适配 ${p.name}`, dot: p.color }))}
               />
+
+              <button
+                type="button"
+                className="ghost sm rx-compact-btn"
+                onClick={() => setAssetVaultOpen(true)}
+                title="管理跨工程复用的角色定妆图、产品主体图与固定场景资产库"
+              >
+                <Icon name="layers" /><span>资产库</span>
+              </button>
 
               <button
                 type="button"
@@ -2758,6 +2792,17 @@ export function VideoRemixStudio({ ctx }) {
         brandKits={brandKits}
         onSavedBrandKits={() => loadSettingsAndList()}
         onCacheCleared={() => loadSettingsAndList()}
+      />
+
+      <RemixAssetVaultModal
+        open={assetVaultOpen}
+        onClose={() => setAssetVaultOpen(false)}
+        settings={settings}
+        onOpenSettings={() => {
+          setAssetVaultOpen(false);
+          setSetupFocus("mediagen");
+          setSetupOpen(true);
+        }}
       />
 
       <RemixRecipeModal
